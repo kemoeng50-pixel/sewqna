@@ -29,6 +29,7 @@ export function serializeStore(s, { withTheme = true } = {}) {
     departments: decodeDepartments(s.departments),
     returnDays: s.return_days ?? 3,
     reserveHours: s.reserve_hours ?? 24,
+    deliveryDays: Math.max(1, Number(s.delivery_days) || 1), // not set = the normal 24 hours
     deliveryMode: s.delivery_mode === 'platform' ? 'platform' : 'store',
     city: s.city,
     phone: s.phone,

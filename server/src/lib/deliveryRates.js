@@ -9,6 +9,7 @@ const clean = (value) =>
     .replace(/[أإآ]/g, 'ا')
     .replace(/ة/g, 'ه')
     .replace(/ى/g, 'ي')
+    .replace(/ذ/g, 'ز') // «كفر أبو ذكرى» (sheet) = «كفر أبو زكري» (how customers type it)
     .replace(/[,\-،_.]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();

@@ -38,7 +38,7 @@ function Copyable({ text }) {
 /** A friend arrived through an invite link: leave a number, get the gift coupon. */
 function Friend({ code, cfg }) {
   const { lang } = useI18n();
-  const acc = useBuyer()?.buyer; const hasAcc = !!acc?.hasPhone;
+  const acc = useBuyer()?.buyer; const hasAcc = !!acc; // signed in (Google is enough): the invite is saved on the account itself
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
   const [res, setRes] = useState(null);
@@ -95,7 +95,7 @@ function Inviter({ cfg }) {
   const [mine, setMine] = useState(read());
   const [err, setErr] = useState('');
   const [st, setSt] = useState(null);
-  const acc = useBuyer()?.buyer; const accPhone = acc?.hasPhone ? cleanPhone(acc.phone) : ''; // signed-in shopper: the account number is used, nothing to type
+  const acc = useBuyer()?.buyer; const accPhone = acc ? (acc.hasPhone ? cleanPhone(acc.phone) : 'account') : ''; // signed-in shopper: the account number is used, nothing to type
   useEffect(() => {
     if (mine || !accPhone) return;
     api('/growth/referral/join', { method: 'POST', body: {} }).then((r) => { save({ code: r.code, token: r.token }); setMine({ code: r.code, token: r.token }); }).catch((x) => setErr(errText(x)));
@@ -117,8 +117,8 @@ function Inviter({ cfg }) {
           <p className="mt-4 rounded-2xl bg-surface p-4 text-center text-sm text-muted" role="status">{err ? <span className="text-danger">{err}</span> : 'بنجهّز رابطك على حسابك…'}</p>
         ) : (
           <div className="mt-4 space-y-3">
-            <Button to="/account" size="lg" full onClick={() => { try { sessionStorage.setItem('twist.after.login', '/invite'); } catch { /* ok */ } }}>{acc ? 'ضيف رقم موبايلك لحسابك' : 'سجّل دخول وخد رابطك'}</Button>
-            <p className="text-center text-[12.5px] text-muted">{acc ? 'محتاجين رقم موبايل على حسابك عشان نبعتلك المكافأة.' : 'رابطك بيتحفظ على حسابك، وكوبونات المكافأة بتوصلك فيه.'}</p>
+            <Button to="/account" size="lg" full onClick={() => { try { sessionStorage.setItem('twist.after.login', '/invite'); } catch { /* ok */ } }}>سجّل دخول وخد رابطك</Button>
+            <p className="text-center text-[12.5px] text-muted">رابطك بيتحفظ على حسابك، وكوبونات المكافأة بتوصلك فيه.</p>
           </div>
         )
       ) : (

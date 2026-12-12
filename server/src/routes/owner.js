@@ -158,6 +158,7 @@ const storeSchema = z.object({
   lat: z.coerce.number().min(-90).max(90).nullable().optional(), lng: z.coerce.number().min(-180).max(180).nullable().optional(),
   return_days: z.coerce.number().int().min(0).max(60).optional(),
   reserve_hours: z.coerce.number().int().min(0).max(72).optional(),
+  delivery_days: z.coerce.number().int().min(1).max(14).optional(),
   opens_at: z.union([z.literal(''), z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, 'time_invalid')]).optional().nullable(),
   closes_at: z.union([z.literal(''), z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, 'time_invalid')]).optional().nullable(),
   day_off: z.union([z.literal(''), z.coerce.number().int().min(0).max(6)]).optional().nullable(),
@@ -187,6 +188,7 @@ r.put('/store', h((req, res) => {
     body.hours_json = hv ? JSON.stringify(hv) : null;
     Object.assign(body, hv ? legacyFromSchedule(hv) : { opens_at: null, closes_at: null, day_off: null });
   }
+  if (body.delivery_days > 7 && !req.adminStore) throw new AppError(422, 'validation_failed', 'A store can promise up to 7 days. Longer needs the admin.', { delivery_days: 'too_long' });
   if (!req.adminStore) delete body.departments; // أقسام المتجر الرئيسية بيحددها الأدمن بس، مش صاحب المحل
   if (body.departments) { assertDepartments(body.departments); const d = body.departments; body.departments = encodeDepartments(d); body.category = d.length === 1 ? d[0] : 'mixed'; }
   update('stores', req.store.id, body);

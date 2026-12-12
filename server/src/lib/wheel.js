@@ -197,8 +197,9 @@ export function pickPrize(todayCounts, rand = () => crypto.randomInt(0, 1e9) / 1
  */
 export function spinWheel(phone, { ip = '', rand } = {}) {
   if (!wheelOn()) throw new AppError(404, 'wheel_off', 'The wheel is not available right now.');
-  phone = cleanPhone(phone);
-  if (!PHONE.test(phone)) throw new AppError(422, 'phone_invalid', 'Enter a valid Egyptian mobile number.');
+  // a Google account without a number is identified by its own «g_…» key (set by the server from the signed-in account, never from the request body): one spin per account
+  phone = /^g_[A-Za-z0-9_-]{4,64}$/.test(String(phone || '')) ? String(phone) : cleanPhone(phone);
+  if (!PHONE.test(phone) && !phone.startsWith('g_')) throw new AppError(422, 'phone_invalid', 'Enter a valid Egyptian mobile number.');
   if (q.get('SELECT 1 FROM wheel_blocked WHERE phone=?', [phone])) throw new AppError(403, 'wheel_blocked', 'This number can’t use the wheel.');
   // short burst guard (the shared limiter keeps at most one hour of history) + a real per-day cap counted from the table
   checkRateLimit(`wheel:ip:${ip || 'x'}`, { max: 10, windowMs: 3600e3, code: 'rate_limited', message: 'Too many tries from this connection. Try again later.' });

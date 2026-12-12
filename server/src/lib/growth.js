@@ -10,6 +10,12 @@ import { AppError } from './errors.js';
 import { checkRateLimit } from './rate-limit.js';
 import { cleanPhone } from './wheel.js';
 
+/** The shopper's identity here is a real mobile number or, for a Google account without one, the account's own «g_…» key (set by the server from the signed-in account). */
+const GKEY = /^g_[A-Za-z0-9_-]{4,64}$/;
+const PH = /^01[0125][0-9]{8}$/;
+const whoIs = (raw) => (GKEY.test(String(raw || '')) ? String(raw) : cleanPhone(raw));
+const whoOk = (id) => PH.test(id) || GKEY.test(id);
+
 db.exec(`CREATE TABLE IF NOT EXISTS growth_referrals (
   id INTEGER PRIMARY KEY, phone TEXT NOT NULL UNIQUE, code TEXT NOT NULL UNIQUE, token TEXT NOT NULL UNIQUE,
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
@@ -112,8 +118,8 @@ const refOn = () => getConfig().referral.on;
 /** The inviter gets a code to share (stable per number) and a private token to see their rewards. */
 export function joinReferral(rawPhone, { ip } = {}) {
   if (!refOn()) throw new AppError(404, 'referral_off', 'Referral is not available.');
-  const phone = cleanPhone(rawPhone);
-  if (!/^01[0125][0-9]{8}$/.test(phone)) throw new AppError(422, 'phone_invalid', 'Invalid phone', { phone: 'invalid' });
+  const phone = whoIs(rawPhone);
+  if (!whoOk(phone)) throw new AppError(422, 'phone_invalid', 'Invalid phone', { phone: 'invalid' });
   checkRateLimit(`ref:join:${ip || 'x'}`, { max: 10, windowMs: 3600e3, code: 'rate_limited', message: 'Too many tries. Try again later.' });
   let r = q.get('SELECT code, token FROM growth_referrals WHERE phone=?', [phone]);
   if (!r) {
@@ -143,8 +149,8 @@ export function recordVisit(rawCode, { ip, vt } = {}) {
 export function claimReferral(rawCode, rawPhone, { ip, vt } = {}) {
   const cfg = getConfig().referral;
   if (!cfg.on) throw new AppError(404, 'referral_off', 'Referral is not available.');
-  const phone = cleanPhone(rawPhone);
-  if (!/^01[0125][0-9]{8}$/.test(phone)) throw new AppError(422, 'phone_invalid', 'Invalid phone', { phone: 'invalid' });
+  const phone = whoIs(rawPhone);
+  if (!whoOk(phone)) throw new AppError(422, 'phone_invalid', 'Invalid phone', { phone: 'invalid' });
   checkRateLimit(`ref:claim:${ip || 'x'}`, { max: 5, windowMs: 3600e3, code: 'rate_limited', message: 'Too many tries. Try again later.' });
   return tx(() => {
     const code0 = String(rawCode || '').trim().toUpperCase();

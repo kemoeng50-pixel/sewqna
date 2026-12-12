@@ -16,6 +16,8 @@ import Button from '../../components/ui/Button.jsx';
 import FinalSaleNote from '../../components/market/FinalSaleNote.jsx';
 import TrySizes from '../../components/market/TrySizes.jsx';
 import MarketHeader from '../../components/market/MarketHeader.jsx';
+import ShipmentChoice from '../../components/market/ShipmentChoice.jsx';
+import { useDeliveryDays, daysText } from '../../lib/deliveryDays.js';
 import DeliveryBreakdown from '../../components/market/DeliveryBreakdown.jsx';
 import { loadGifts } from '../../lib/promoClient.js';
 import { GiftRows, AppliedOffers } from '../../components/promo/CartOffers.jsx';
@@ -28,6 +30,17 @@ import { journeyPlace, journeyContact, journeyLog } from '../../lib/journey.js';
 
 const PHONE = /^01[0125][0-9]{8}$/;
 // fills the delivery fields from one of the signed-in shopper's saved addresses (name / phone only when still empty)
+const nzArea = (v) => ` ${String(v || '').toLocaleLowerCase('ar-EG').replace(/[\u064B-\u065F\u0670]/g, '').replace(/[أإآ]/g, 'ا').replace(/ة/g, 'ه').replace(/ى/g, 'ي').replace(/ذ/g, 'ز').replace(/[,\-،_.\n]/g, ' ').replace(/\s+/g, ' ').trim()} `;
+/** Longest listed area whose whole name appears in the text (null if none); `skip` = the name already chosen. */
+const areaInText = (areas, gov, text, skip = '') => {
+  const t = nzArea(text); let best = null;
+  for (const a of areas) {
+    if (a.governorate && a.governorate !== '*' && a.governorate !== gov) continue;
+    const n = nzArea(a.name); if (n.trim().length < 3 || n.trim() === nzArea(skip).trim()) continue;
+    if (t.includes(n) && (!best || n.length > nzArea(best.name).length)) best = a;
+  }
+  return best;
+};
 const withSavedAddress = (f, a) => ({ ...f, governorate: a.governorate || f.governorate, city: a.city, address: a.address, name: f.name.trim() ? f.name : (a.name || f.name), phone: f.phone.trim() ? f.phone : (a.phone || f.phone) });
 
 export default function MarketCheckout() {
@@ -55,6 +68,9 @@ export default function MarketCheckout() {
   const [coords, setCoords] = useState(null);
   const [quotes, setQuotes] = useState(null);
   const [deliveryQuote, setDeliveryQuote] = useState(null);
+  const [shipMode, setShipMode] = useState('together'); // only matters when the stores' delivery times differ: one shipment or one per delivery time
+  const [quotedMode, setQuotedMode] = useState('together'); // which choice the shown fee was calculated for: a tap on «place order» right after switching must never use the old fee
+  const [mixedInfo, setMixedInfo] = useState(null); // kept while the fee is re-fetched so the choice card never flickers away
   const [quoteVersion, setQuoteVersion] = useState(0);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
@@ -72,6 +88,8 @@ export default function MarketCheckout() {
   const groupKey = JSON.stringify(groups.map((g) => [g.slug, g.items.map((i) => [i.productId, i.variantId, i.qty])]));
   // A store that closed while its pieces sat in the basket would block pricing and delivery: drop it and tell the shopper.
   const slugKey = groups.map((g) => g.slug).sort().join(',');
+  const deliveryDays = useDeliveryDays(groups.map((g) => g.slug));
+  const maxDays = Math.max(1, ...groups.map((g) => deliveryDays[g.slug] || 1));
   useEffect(() => {
     if (!slugKey) return undefined;
     let alive = true;
@@ -145,42 +163,34 @@ export default function MarketCheckout() {
 
   useEffect(() => {
     let alive = true;
-    if (!groups.length || form.city.trim().length < 2) { setDeliveryQuote(null); return () => { alive = false; }; }
+    if (!groups.length || form.city.trim().length < 2) { setDeliveryQuote(null); setMixedInfo(null); return () => { alive = false; }; }
     setDeliveryQuote(null);
     const timer = setTimeout(() => {
-      api('/marketplace/delivery-fee', { method: 'POST', body: { governorate: form.governorate, city: form.city.trim(), ...(phoneForQuote ? { phone: phoneForQuote } : {}), stores: groups.map((g) => ({ slug: g.slug, gifts: loadGifts(g.slug), items: g.items.map((l) => ({ productId: l.productId, variantId: l.variantId, qty: l.qty })), ...(codes[g.slug] ? { coupon: codes[g.slug] } : {}) })) } })
-        .then((fee) => { if (alive) setDeliveryQuote(fee); })
+      api('/marketplace/delivery-fee', { method: 'POST', body: { governorate: form.governorate, city: form.city.trim(), shipments: shipMode, ...(phoneForQuote ? { phone: phoneForQuote } : {}), stores: groups.map((g) => ({ slug: g.slug, gifts: loadGifts(g.slug), items: g.items.map((l) => ({ productId: l.productId, variantId: l.variantId, qty: l.qty })), ...(codes[g.slug] ? { coupon: codes[g.slug] } : {}) })) } })
+        .then((fee) => { if (alive) { setDeliveryQuote(fee); setQuotedMode(shipMode); setMixedInfo(fee.mixed || null); if (!fee.mixed) setShipMode('together'); } })
         .catch(() => { if (alive) setError(ar ? 'مش قادرين نحدد رسوم التوصيل للمنطقة دي. جرّب تاني.' : 'We could not calculate delivery for this area. Please try again.'); });
     }, 300);
     return () => { alive = false; clearTimeout(timer); };
-  }, [groupKey, ar, form.governorate, form.city, quoteVersion, JSON.stringify(codes), phoneForQuote]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [groupKey, ar, form.governorate, form.city, quoteVersion, JSON.stringify(codes), phoneForQuote, shipMode]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const [areas, setAreas] = useState([]);
   useEffect(() => { let alive = true; api('/marketplace/delivery-areas').then((d) => { if (alive) setAreas((d?.areas || []).map((x) => ({ ...x, name: x?.name || x?.city })).filter((x, i, arr) => x.name && arr.findIndex((y) => y.name === x.name) === i)); }).catch(() => {}); return () => { alive = false; }; }, []);
   const sortedAreas = useMemo(() => [...areas].sort((a, b) => String(a.name).localeCompare(String(b.name), 'ar')), [areas]);
-  const nearestArea = (lat, lng) => {
-    let best = null; let bestKm = 2.5; // only trust a listed area when the pin is within ~2.5 km of it
-    for (const a of areas) {
-      if (a.lat == null || a.lng == null) continue;
-      const dLat = (a.lat - lat) * 111; const dLng = (a.lng - lng) * 111 * Math.cos((lat * Math.PI) / 180);
-      const km = Math.hypot(dLat, dLng);
-      if (km < bestKm) { bestKm = km; best = a; }
-    }
-    return best;
-  };
   const [pinnedArea, setPinnedArea] = useState('');
+  const [pinChoices, setPinChoices] = useState([]); // up to 3 listed areas around the pin, shown as tap-to-confirm chips (never applied silently)
+  const nearbyAreas = (lat, lng, skipName) => areas
+    .filter((x) => x.lat != null && x.lng != null && x.name !== skipName)
+    .map((x) => ({ x, km: Math.hypot((x.lat - lat) * 111, (x.lng - lng) * 111 * Math.cos((lat * Math.PI) / 180)) }))
+    .filter((e) => e.km <= 4).sort((m, n) => m.km - n.km).slice(0, 3).map((e) => e.x);
   const [showMap, setShowMap] = useState(false);
 
   const set = (key) => (event) => { setError(''); setForm((f) => ({ ...f, [key]: event.target.value })); };
 
   const handleLocationChange = async (lat, lng, details) => {
     setCoords({ lat, lng });
-    const near = nearestArea(lat, lng);
-    if (near) {
-      setPinnedArea(near.name);
-      setForm((f) => ({ ...f, city: near.name, address: f.address.trim() ? f.address : (details?.secondaryName || details?.primaryName || f.address) }));
-      return;
-    }
+    // Nothing is applied from the pin by itself (a street called «شارع المحطة» must not become the area «المحطة»). A listed area named by the map goes first in the chips, then the nearest pinned ones; the customer taps to confirm.
+    const near = areaInText(areas, form.governorate, [details?.primaryName, details?.secondaryName, details?.name, details?.city].filter(Boolean).join(' . '));
+    setPinChoices([...(near ? [near] : []), ...nearbyAreas(lat, lng, near?.name)].slice(0, 3));
     setPinnedArea('');
     if (details?.primaryName || details?.name) {
       const cityName = details.city || (details.shortName || details.name?.split(',')[0]);
@@ -215,6 +225,11 @@ export default function MarketCheckout() {
   const needsDeliveryFee = quoteRows.some(({ quote }) => (quote?.shipping || 0) > 0);
   const feePending = deliveryQuote?.feeStatus === 'pending'; // one courier trip = one fee for the whole basket (+10 when a shop is >5 km from the others); only an unlisted area is left to the Twist team // area not on the price list: customer service quotes the shipping
   const shipping = needsDeliveryFee && !feePending ? (deliveryQuote?.fee || 0) : 0;
+  // The price comes from the Area field only. If it is not on the list but the address names a listed area, SUGGEST it (the customer taps to confirm; nothing is changed silently).
+  const areaGuess = useMemo(() => {
+    if (!feePending || deliveryQuote?.reason === 'shop_location') return null;
+    return areaInText(sortedAreas, form.governorate, form.address, form.city);
+  }, [feePending, deliveryQuote?.reason, form.address, form.city, form.governorate, sortedAreas]);
   const total = subtotal - discount + shipping;
 
   const applyCode = (event) => {
@@ -232,12 +247,12 @@ export default function MarketCheckout() {
     if (form.name.trim().length < 2 || !PHONE.test(form.phone.trim()) || !form.city.trim() || form.address.trim().length < 6) {
       setError(ar ? 'راجع الاسم ورقم الموبايل والمدينة والعنوان، واكتب رقم موبايل مصري صحيح.' : 'Please check your name, Egyptian mobile number, city and address.'); return;
     }
-    if (!quotes || !deliveryQuote || hasErrors) { setError(ar ? 'راجع توفر المنتجات ورسوم التوصيل للمنطقة، وحاول تاني.' : 'Review item availability and delivery fee for this area, then try again.'); return; }
+    if (!quotes || !deliveryQuote || hasErrors || (mixedInfo && quotedMode !== shipMode)) { setError(ar ? 'راجع توفر المنتجات ورسوم التوصيل للمنطقة، وحاول تاني.' : 'Review item availability and delivery fee for this area, then try again.'); return; }
     setBusy(true);
     journeyPlace(`${form.city.trim()}${form.governorate ? `، ${t(`gov.${form.governorate}`)}` : ''}`, showMap && coords ? 'gps' : 'area'); // admin «رحلة الزوار»: confirmed location of this visitor
     try {
       const result = await api('/marketplace/orders', { method: 'POST', body: {
-        name: form.name.trim(), phone: form.phone.trim(), governorate: form.governorate, city: form.city.trim(), address: form.address.trim(), notes: form.notes.trim(),
+        name: form.name.trim(), phone: form.phone.trim(), governorate: form.governorate, city: form.city.trim(), address: form.address.trim(), notes: form.notes.trim(), shipments: mixedInfo ? shipMode : 'together',
         ...(feePending ? {} : { expectedShipping: shipping }), expectedTotal: total,
         stores: groups.map((g) => ({ slug: g.slug, gifts: loadGifts(g.slug), storeNote: (storeNotes[g.slug] || '').trim(), items: g.items.map((l) => ({ productId: l.productId, variantId: l.variantId, qty: l.qty, ...(tryPick && tryPick.key === `${g.slug}:${l.productId}:${l.variantId || 0}` ? { tryVariantId: tryPick.altVariantId } : {}) })), ...(codes[g.slug] ? { coupon: codes[g.slug] } : {}) })),
       } });
@@ -279,8 +294,26 @@ export default function MarketCheckout() {
           <Field label={ar ? 'المحافظة' : 'Governorate'}><Select value={form.governorate} onChange={set('governorate')}>{GOVERNORATES.map((g) => <option key={g} value={g}>{t(`gov.${g}`)}</option>)}</Select></Field>
           <Field label={ar ? 'المنطقة' : 'Area'} hint={pinnedArea ? (ar ? `حددنا منطقتك من الدبوس: ${pinnedArea}. لو غلط غيّرها.` : `Area set from your pin: ${pinnedArea}. Change it if wrong.`) : undefined}>
             <AreaCombobox areas={sortedAreas} value={form.city} lang={lang}
-              onText={(v) => { setError(''); setPinnedArea(''); setForm((f) => ({ ...f, city: v })); }}
+              onText={(v) => { setError(''); setPinnedArea(''); setPinChoices([]); setForm((f) => ({ ...f, city: v })); }}
               onPick={(a) => { setError(''); setPinnedArea(''); setForm((f) => ({ ...f, city: a.name })); if (a.lat != null && a.lng != null) setCoords({ lat: a.lat, lng: a.lng }); }} />
+            {pinChoices.length > 0 && (
+              <div className="mt-2">
+                <p className="mb-1.5 text-xs font-semibold text-muted">{ar ? 'اختار منطقتك من القريب من الدبوس:' : 'Pick your area near the pin:'}</p>
+                <div className="flex flex-wrap gap-1.5">
+                  {pinChoices.map((a, i) => {
+                    const on = form.city === a.name;
+                    return (
+                      <button key={a.id ?? a.name} type="button" aria-pressed={on}
+                        onClick={() => { setError(''); setPinnedArea(a.name); setForm((f) => ({ ...f, city: a.name })); }}
+                        className={`rounded-full border px-3 py-1.5 text-xs font-semibold ${on ? 'border-brand bg-brand text-white' : 'border-line bg-white text-muted'}`}>
+                        {a.name}{a.distanceKm == null && a.fee > 0 ? ` · ${formatMoney(a.fee, lang)}` : ''}{i === 0 && !on ? (ar ? ' (الأقرب)' : ' (closest)') : ''}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+            {areaGuess && <button type="button" onClick={() => { setError(''); setPinnedArea(''); setForm((f) => ({ ...f, city: areaGuess.name })); if (areaGuess.lat != null && areaGuess.lng != null) setCoords({ lat: areaGuess.lat, lng: areaGuess.lng }); }} className="mt-1.5 block w-full rounded-lg border border-brand/30 bg-brand/5 px-3 py-2 text-start text-xs font-semibold leading-5 text-brand">{ar ? `شايفين «${areaGuess.name}» في عنوانك. دوس هنا لو دي منطقتك وهنحسب التوصيل ليها.` : `We see “${areaGuess.name}” in your address. Tap here if that is your area and we will price delivery to it.`}</button>}
             {deliveryQuote && (feePending
               ? <p role="status" className="mt-1.5 text-xs font-medium leading-5 text-amber-700">{deliveryQuote.reason === 'shop_location' ? (ar ? 'طلبك من أكتر من محل. كمّل الطلب وفريق تويست هيتواصل معاك بمصاريف الشحن.' : 'Your basket spans several shops. Place the order and the Twist team will contact you about shipping.') : (ar ? 'منطقتك مش في جدول التوصيل. كمّل الطلب وفريق تويست هيبلغك بمصاريف الشحن.' : 'Your area is not on our delivery list. Place the order and the Twist team will let you know the shipping cost.')}</p>
               : deliveryQuote.fee > 0 && <p role="status" className="mt-1.5 text-xs font-medium text-brand">{ar ? `التوصيل لمنطقتك: ${formatMoney(deliveryQuote.fee, lang)}` : `Delivery to your area: ${formatMoney(deliveryQuote.fee, lang)}`}</p>)}
@@ -313,8 +346,10 @@ export default function MarketCheckout() {
         </section>
         <TrySizes items={cart.items} phone={phoneForQuote} pick={tryPick} onPick={setTryPick} version={tryVersion} />
         <FinalSaleNote items={cart.items} />
+        {mixedInfo && <ShipmentChoice mixed={mixedInfo} mode={shipMode} onMode={setShipMode} lang={lang} stores={Object.fromEntries(groups.map((g) => [g.slug, g.name?.[lang] || g.name?.ar || g.slug]))} />}
+        {maxDays > 1 && !mixedInfo && <p className="rounded-xl bg-secondary px-3 py-2.5 text-center text-[13px] font-semibold text-on-secondary" role="status">{groups.length > 1 ? groups.map((g) => `${g.name?.[lang] || g.name?.ar || g.slug}: ${(deliveryDays[g.slug] || 1) === 1 ? (ar ? 'يوم' : '1 day') : (ar ? `${deliveryDays[g.slug]} أيام` : `${deliveryDays[g.slug]} days`)}`).join(' · ') : daysText(maxDays, ar)}</p>}
         {error && <p role="alert" className="rounded-xl bg-sale/10 p-3 text-sm text-sale">{error}</p>}
-        <Button type="submit" size="lg" full loading={busy} disabled={!quotes || !deliveryQuote || hasErrors}>{feePending ? (ar ? `إرسال الطلب · ${formatMoney(subtotal, lang)} منتجات` : `Place order · ${formatMoney(subtotal, lang)} items`) : groups.length > 1 ? (ar ? `تأكيد ${groups.length} طلبات · ${formatMoney(total, lang)}` : `Confirm ${groups.length} orders · ${formatMoney(total, lang)}`) : (ar ? `تأكيد الطلب · ${formatMoney(total, lang)}` : `Place order · ${formatMoney(total, lang)}`)}</Button>
+        <Button type="submit" size="lg" full loading={busy} disabled={!quotes || !deliveryQuote || hasErrors || Boolean(mixedInfo && quotedMode !== shipMode)}>{feePending ? (ar ? `إرسال الطلب · ${formatMoney(subtotal, lang)} منتجات` : `Place order · ${formatMoney(subtotal, lang)} items`) : groups.length > 1 ? (ar ? `تأكيد ${groups.length} طلبات · ${formatMoney(total, lang)}` : `Confirm ${groups.length} orders · ${formatMoney(total, lang)}`) : (ar ? `تأكيد الطلب · ${formatMoney(total, lang)}` : `Place order · ${formatMoney(total, lang)}`)}</Button>
         {!hasErrors && (!quotes || !deliveryQuote) && <p role="status" className="text-center text-xs font-medium text-brand">{ar ? 'بنحسب رسوم التوصيل… كمّل الاسم والموبايل والعنوان وهيتفعّل الزر تلقائيًا.' : 'Calculating delivery… finish name, phone and address and the button will unlock.'}</p>}
         <p className="flex items-center justify-center gap-2 text-xs text-muted"><Lock className="h-3.5 w-3.5" />{ar ? 'كل محل هيستلم طلبه ويديره بشكل منفصل.' : 'Each store receives and manages its own order.'}</p>
       </form>

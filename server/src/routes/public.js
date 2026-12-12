@@ -1671,24 +1671,57 @@ r.post('/marketplace/returning', h((req, res) => {
 /** Which stores in a shopper's basket are no longer open (closed, suspended or removed), so the checkout can drop them instead of getting stuck. */
 r.post('/marketplace/cart-check', h((req, res) => {
   const { slugs } = z.object({ slugs: z.array(z.string().trim().min(1).max(80)).min(1).max(40) }).parse(req.body);
-  const closed = [];
-  for (const slug of new Set(slugs)) { try { loadStore(slug); } catch { closed.push(slug); } }
-  res.json({ closed });
+  const closed = []; const days = {}; // days: each open store's promised delivery time (not set = 1 day / 24 hours)
+  for (const slug of new Set(slugs)) { try { const s = loadStore(slug); days[slug] = Math.max(1, Number(s.delivery_days) || 1); } catch { closed.push(slug); } }
+  res.json({ closed, days });
 }));
 
+/**
+ * Shipments of one basket. Stores with the same delivery time always travel together. When the basket mixes different times the shopper
+ * chooses: ONE shipment (everything arrives with the slowest store, one delivery fee) or SPLIT (a shipment per delivery time: each arrives
+ * on its own day with its own delivery fee). entries = [{ slug, storeId, qt, days }]; returns one group per shipment.
+ */
+const daysOf = (store) => Math.max(1, Number(store.delivery_days) || 1);
+function shipmentGroups(entries, governorate, city, mode) {
+  const times = [...new Set(entries.map((e) => e.days))].sort((a, b) => a - b);
+  const plan = mode === 'split' && times.length > 1 ? times.map((d) => entries.map((e, i) => (e.days === d ? i : -1)).filter((i) => i >= 0)) : [entries.map((_, i) => i)];
+  return plan.map((idxs) => {
+    const es = idxs.map((i) => entries[i]);
+    const bd = computeBasketDelivery(es.map((e) => e.slug), governorate, city);
+    const net = es.reduce((sum, e) => sum + e.qt.subtotal - e.qt.discount, 0);
+    const ids = es.map((e) => e.storeId);
+    const platformFree = platformFreeApplies(net, ids);
+    const shipCamp = platformFree ? shippingCampaignOnly(net, ids) : null; // delivery made free ONLY by a free-shipping campaign: what the shopper would have paid is Twist's cost
+    const needsFee = es.some((e) => e.qt.shipping > 0);
+    const pendingFee = needsFee && !platformFree && !bd.matched; // area not on the price list: placed without a fee, customer service calls with the cost
+    const split = splitSharedDeliveryFee(bd.fee, es.map((e) => ({ freeShipping: platformFree || e.qt.shipping === 0 })));
+    const campaignSplit = shipCamp ? splitSharedDeliveryFee(bd.fee, es.map((e) => ({ freeShipping: e.qt.shipping === 0 && !e.qt.campaignShipping }))) : null;
+    return { idxs, slugs: es.map((e) => e.slug), days: Math.max(...es.map((e) => e.days)), bd, platformFree, shipCamp, needsFee, pendingFee, split, campaignSplit };
+  });
+}
+
 r.post('/marketplace/delivery-fee', h((req, res) => {
-  const body = z.object({ governorate: z.string().trim().min(2).max(40), city: z.string().trim().min(2).max(60), phone: z.string().max(20).optional().nullable(), stores: z.array(z.object({ slug: z.string().trim().min(1).max(80), items: cartItems, coupon: z.string().trim().max(40).optional().nullable(), gifts: giftChoices })).min(1).max(20) }).parse(req.body);
+  const body = z.object({ governorate: z.string().trim().min(2).max(40), city: z.string().trim().min(2).max(60), phone: z.string().max(20).optional().nullable(), shipments: z.enum(['together', 'split']).optional(), stores: z.array(z.object({ slug: z.string().trim().min(1).max(80), items: cartItems, coupon: z.string().trim().max(40).optional().nullable(), gifts: giftChoices })).min(1).max(20) }).parse(req.body);
   if (new Set(body.stores.map((s) => s.slug)).size !== body.stores.length) throw badRequest('duplicate_store', 'A store can only appear once.');
-  const storeQuotes = body.stores.map(({ slug, items, coupon, gifts }) => quote(loadStore(slug), items, coupon, { phone: body.phone, giftChoices: gifts }));
-  const bd = computeBasketDelivery(body.stores.map((s) => s.slug), body.governorate, body.city);
-  const platformFree = platformFreeApplies(storeQuotes.reduce((sum, qt) => sum + qt.subtotal - qt.discount, 0), storeQuotes.map((qt) => qt.storeId));
-  const split = splitSharedDeliveryFee(bd.fee, storeQuotes.map((qt) => ({ freeShipping: platformFree || qt.shipping === 0 })));
-  const needsFee = storeQuotes.some((qt) => qt.shipping > 0);
+  const stores = body.stores.map((s) => loadStore(s.slug));
+  const storeQuotes = body.stores.map(({ items, coupon, gifts }, i) => quote(stores[i], items, coupon, { phone: body.phone, giftChoices: gifts }));
+  const entries = body.stores.map((s, i) => ({ slug: s.slug, storeId: storeQuotes[i].storeId, qt: storeQuotes[i], days: daysOf(stores[i]) }));
+  const feeOf = (g) => (g.needsFee && !g.platformFree ? g.split.customerFee : 0);
+  const sum = (gs) => ({ fee: gs.reduce((a, g) => a + feeOf(g), 0), pending: gs.some((g) => g.pendingFee) });
+  const groups = shipmentGroups(entries, body.governorate, body.city, body.shipments);
+  const first = groups[0];
+  const storeShares = []; groups.forEach((g) => g.idxs.forEach((i, k) => { storeShares[i] = g.split.storeShares[k]; }));
+  const mixed = new Set(entries.map((e) => e.days)).size > 1 ? { // the shopper picks: one shipment with the slowest store, or one shipment per delivery time
+    stores: Object.fromEntries(entries.map((e) => [e.slug, e.days])),
+    together: { ...sum(shipmentGroups(entries, body.governorate, body.city, 'together')), days: Math.max(...entries.map((e) => e.days)) },
+    split: { ...sum(shipmentGroups(entries, body.governorate, body.city, 'split')), groups: shipmentGroups(entries, body.governorate, body.city, 'split').map((g) => ({ slugs: g.slugs, days: g.days })) },
+  } : null;
   res.json({
-    platformFree,
-    fee: needsFee && !platformFree ? split.customerFee : 0, feeStatus: needsFee && !platformFree && !bd.matched ? 'pending' : 'confirmed', fullRouteFee: bd.fee, storeShares: split.storeShares,
-    matched: bd.matched, reason: bd.reason, scope: bd.scope, pickupStops: bd.stopCount, pickupZones: bd.zones.length,
-    breakdown: { zones: bd.zones.map(({ courierCost, ...z }) => z), subtotal: bd.subtotal, percent: bd.percent, discount: bd.discount, total: bd.fee },
+    platformFree: groups.every((g) => g.platformFree),
+    fee: groups.reduce((a, g) => a + feeOf(g), 0), feeStatus: groups.some((g) => g.pendingFee) ? 'pending' : 'confirmed', fullRouteFee: groups.reduce((a, g) => a + g.bd.fee, 0), storeShares,
+    matched: groups.every((g) => g.bd.matched), reason: groups.find((g) => !g.bd.matched)?.bd.reason ?? first.bd.reason, scope: first.bd.scope, pickupStops: groups.reduce((a, g) => a + g.bd.stopCount, 0), pickupZones: groups.reduce((a, g) => a + g.bd.zones.length, 0),
+    breakdown: groups.length === 1 ? { zones: first.bd.zones.map(({ courierCost, ...z }) => z), subtotal: first.bd.subtotal, percent: first.bd.percent, discount: first.bd.discount, total: first.bd.fee } : null,
+    shipments: groups.length, mixed,
   });
 }));
 
@@ -1918,6 +1951,7 @@ r.post('/stores/:slug/reserve', h((req, res) => {
 
 const marketplaceOrderSchema = orderSchema.omit({ coupon: true, items: true, gifts: true, storeNote: true }).extend({
   stores: z.array(z.object({ slug: z.string().trim().min(1).max(80), storeNote: commentField, items: cartItems, coupon: z.string().trim().max(40).optional().nullable(), gifts: giftChoices })).min(1).max(20),
+  shipments: z.enum(['together', 'split']).optional(), // only matters when the basket mixes delivery times
   expectedShipping: z.number().int().min(0).max(5000).optional(),
   expectedTotal: z.number().int().min(0).max(10000000).optional(),
 });
@@ -1939,32 +1973,28 @@ r.post('/marketplace/orders', h((req, res) => {
     });
     // A fixed-amount or free-delivery Twist code is one gift per basket, not one per store.
     if (prepared.filter(({ qt }) => qt.coupon?.source === 'platform' && qt.coupon.type !== 'percentage').length > 1) throw new AppError(409, 'coupon_one_store', 'This code applies to one store in the basket.');
-    // A marketplace checkout is one customer delivery even though each shop
-    // still receives and fulfils its own sub-order. Charge one platform fee.
+    // A marketplace checkout is one customer delivery even though each shop still receives and fulfils its own sub-order: one shipment and
+    // one platform fee. If the stores' delivery times differ the shopper may split it into a shipment per delivery time (each with its own fee).
     // Store thresholds decide whether the shared destination-based delivery fee applies.
-    const needsFee = prepared.some(({ qt }) => qt.shipping > 0);
-    const basketDelivery = computeBasketDelivery(prepared.map(({ store }) => store.slug), body.governorate, body.city);
-    const fullRouteFee = basketDelivery.fee;
-    const basketNet = prepared.reduce((sum, { qt }) => sum + qt.subtotal - qt.discount, 0);
-    const platformFree = platformFreeApplies(basketNet, prepared.map(({ store }) => store.id));
-    // Delivery made free ONLY by a free-shipping campaign: remember what the customer would have paid (Twist's revenue given up).
-    const shipCamp = platformFree ? shippingCampaignOnly(basketNet, prepared.map(({ store }) => store.id)) : null;
-    // Area not on the delivery price list: place the order without a fee, customer service calls with the shipping cost.
-    const pendingFee = needsFee && !platformFree && !basketDelivery.matched;
-    const split = splitSharedDeliveryFee(fullRouteFee, prepared.map(({ qt }) => ({ freeShipping: platformFree || qt.shipping === 0 })));
-    const campaignSplit = shipCamp ? splitSharedDeliveryFee(fullRouteFee, prepared.map(({ qt }) => ({ freeShipping: qt.shipping === 0 && !qt.campaignShipping }))) : null;
-    const marketplaceShipping = pendingFee ? 0 : split.customerFee;
+    const groups = shipmentGroups(prepared.map(({ store, qt }) => ({ slug: store.slug, storeId: store.id, qt, days: daysOf(store) })), body.governorate, body.city, body.shipments);
+    const slot = [];
+    for (const g of groups) {
+      const gid = crypto.randomUUID();
+      g.idxs.forEach((i, k) => { slot[i] = { group: gid, pendingFee: g.pendingFee, shipCamp: g.shipCamp, campaignShare: g.campaignSplit?.storeShares[k], shipping: g.pendingFee || g.split.storeShares[k]?.freeShipping ? 0 : g.split.storeShares[k]?.share || 0 }; });
+    }
+    const pendingFee = groups.some((g) => g.pendingFee);
+    const marketplaceShipping = groups.reduce((a, g) => a + (g.pendingFee ? 0 : g.split.customerFee), 0);
     const marketplaceTotal = prepared.reduce((sum, { qt }) => sum + qt.subtotal - qt.discount, 0) + marketplaceShipping;
     if ((!pendingFee && body.expectedShipping != null && body.expectedShipping !== marketplaceShipping)
       || (body.expectedTotal != null && body.expectedTotal !== marketplaceTotal)) {
       throw new AppError(409, 'delivery_fee_changed', 'The delivery fee or order total changed. Please review the updated amount.');
     }
-    const deliveryGroup = crypto.randomUUID();
     const now = nowIso();
     const orders = prepared.map(({ store, qt, storeNote, tryReq }, storeIndex) => {
       // Keep the one basket fee allocated across the store sub-orders so a
       // split dispatch can see each route's correct cash amount.
-      const shipping = pendingFee || split.storeShares[storeIndex]?.freeShipping ? 0 : split.storeShares[storeIndex]?.share || 0;
+      const sl = slot[storeIndex];
+      const shipping = sl.shipping;
       let customer = q.get('SELECT * FROM customers WHERE store_id=? AND phone=?', [store.id, body.phone]);
       if (!customer) {
         const id = insert('customers', { store_id: store.id, name: body.name, phone: body.phone, governorate: body.governorate, city: body.city, address: body.address, created_at: now });
@@ -1977,9 +2007,9 @@ r.post('/marketplace/orders', h((req, res) => {
       const orderId = insert('orders', {
         store_id: store.id, number, customer_id: customer.id, customer_name: body.name, phone: body.phone,
         governorate: body.governorate, city: body.city, address: body.address, notes: body.notes, store_note: storeNote || null,
-        status: 'pending', delivery_fee_status: pendingFee ? 'pending' : 'confirmed', delivery_fee_quote: null, delivery_by: 'platform', delivery_group: deliveryGroup, delivery_route_id: deliveryGroup, delivery_mode: 'pooled', subtotal: qt.subtotal, discount: qt.discount, promo_discount: qt.promoDiscount || 0, shipping, total: qt.subtotal - qt.discount + shipping,
+        status: 'pending', delivery_fee_status: sl.pendingFee ? 'pending' : 'confirmed', delivery_fee_quote: null, delivery_by: 'platform', delivery_group: sl.group, delivery_route_id: sl.group, delivery_mode: 'pooled', subtotal: qt.subtotal, discount: qt.discount, promo_discount: qt.promoDiscount || 0, shipping, total: qt.subtotal - qt.discount + shipping,
         shipping_free: qt.shipping === 0 ? 1 : 0,
-        coupon_code: qt.coupon?.code ?? null, platform_discount: qt.platformDiscount || 0, campaign_id: qt.campaignId || null, campaign_discount: qt.campaignDiscount || 0, campaign_ship_id: shipCamp && !pendingFee && !qt.shipping && campaignSplit.storeShares[storeIndex]?.share ? shipCamp.id : null, campaign_shipping: shipCamp && !pendingFee && !qt.shipping ? (campaignSplit.storeShares[storeIndex]?.freeShipping ? 0 : campaignSplit.storeShares[storeIndex]?.share || 0) : 0, track_token: trackToken, buyer_id: buyerFromReq(req)?.id ?? null, idempotency_key: body.idempotencyKey ? `${body.idempotencyKey}:${store.id}` : null, created_at: now, updated_at: now,
+        coupon_code: qt.coupon?.code ?? null, platform_discount: qt.platformDiscount || 0, campaign_id: qt.campaignId || null, campaign_discount: qt.campaignDiscount || 0, campaign_ship_id: sl.shipCamp && !sl.pendingFee && !qt.shipping && sl.campaignShare?.share ? sl.shipCamp.id : null, campaign_shipping: sl.shipCamp && !sl.pendingFee && !qt.shipping ? (sl.campaignShare?.freeShipping ? 0 : sl.campaignShare?.share || 0) : 0, track_token: trackToken, buyer_id: buyerFromReq(req)?.id ?? null, idempotency_key: body.idempotencyKey ? `${body.idempotencyKey}:${store.id}` : null, created_at: now, updated_at: now,
       });
       consumeCouponAtomically(qt.coupon);
       recordOrderPromotions(orderId, store.id, qt, now);
@@ -1989,7 +2019,7 @@ r.post('/marketplace/orders', h((req, res) => {
       }
       insert('order_events', { order_id: orderId, status: 'pending', note: null, created_at: now });
       attachTry(orderId, tryReq, now);
-      return { orderId, number, trackToken, hasTry: !!tryReq, trySize: tryReq?.altSize, total: qt.subtotal - qt.discount + shipping, subtotal: qt.subtotal, discount: qt.discount, shipping, deliveryFeeStatus: pendingFee ? 'pending' : 'confirmed', deliveryGroup, storeSlug: store.slug, waAuto: Boolean(store.auto_whatsapp) && isWhatsAppConfigured(), customerWa: customerWaReady(), storeWhatsapp: store.whatsapp || store.phone || null, store: { ar: store.name_ar, en: store.name_en } };
+      return { orderId, number, trackToken, hasTry: !!tryReq, trySize: tryReq?.altSize, total: qt.subtotal - qt.discount + shipping, subtotal: qt.subtotal, discount: qt.discount, shipping, deliveryFeeStatus: sl.pendingFee ? 'pending' : 'confirmed', deliveryGroup: sl.group, storeSlug: store.slug, waAuto: Boolean(store.auto_whatsapp) && isWhatsAppConfigured(), customerWa: customerWaReady(), storeWhatsapp: store.whatsapp || store.phone || null, store: { ar: store.name_ar, en: store.name_en } };
     });
     return orders;
   });
@@ -2014,8 +2044,8 @@ r.post('/wheel/spin', h((req, res) => {
   if (wheelNeedsLogin()) { // signed-in shoppers only: the spin is tied to the account's own number, a number typed in the request is ignored
     const b = buyerFromReq(req);
     if (!b) throw new AppError(401, 'login_required', 'Please sign in to spin the wheel.');
-    if (!b.phone || String(b.phone).startsWith('g_')) throw new AppError(422, 'phone_required', 'Add a verified mobile number to your account first.');
-    phone = b.phone;
+    if (!b.phone) throw new AppError(422, 'phone_required', 'Add a verified mobile number to your account first.');
+    phone = b.phone; // Google accounts without a number keep their «g_…» key: signing in with Google is enough, one spin per account
   }
   res.set('Cache-Control', 'no-store');
   res.json(spinWheel(phone, { ip: req.ip }));
@@ -2048,11 +2078,17 @@ function etaFields(o) {
   if (o.status === 'delivered' || o.status === 'cancelled' || o.delivery_by === 'pickup') return { expectedDelivery: null, deliveryDelayed: false, delayNote: null };
   const created = new Date(String(o.created_at || '').includes('T') ? o.created_at : `${String(o.created_at || '').replace(' ', 'T')}Z`);
   const base = Number.isNaN(created.getTime()) ? new Date() : created;
-  const normal = cairoDate(new Date(base.getTime() + 24 * 3600e3));
+  // the store's promised time (not set = 24 hours); orders that travel in ONE shipment arrive with the slowest store of that shipment
+  const days = Math.max(1, Number(o.delivery_group
+    ? q.val("SELECT MAX(s.delivery_days) FROM orders x JOIN stores s ON s.id=x.store_id WHERE x.delivery_group=? AND x.status<>'cancelled'", [o.delivery_group])
+    : q.val('SELECT delivery_days FROM stores WHERE id=?', [o.store_id])) || 1);
+  const normal = cairoDate(new Date(base.getTime() + days * 24 * 3600e3));
   const custom = o.expected_delivery || null;
   const eta = custom && custom > normal ? custom : normal;
   return { expectedDelivery: eta, deliveryDelayed: eta > normal, delayNote: eta > normal ? (o.delay_note || null) : null };
 }
+
+export { etaFields as _etaFields }; // for tests
 
 function trackPayload(o) {
   const s = q.get('SELECT name_ar, name_en, slug, phone, address_ar, address_en, map_url, lat, lng, reserve_hours FROM stores WHERE id=?', [o.store_id]);

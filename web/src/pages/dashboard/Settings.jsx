@@ -25,7 +25,7 @@ import BrandPaletteCard from '../../components/dash/BrandPaletteCard.jsx';
 import { ConfirmDialog } from '../../components/ui/Sheet.jsx';
 import { cx } from '../../components/ui/cx.js';
 
-const FIELDS = ['name_ar', 'name_en', 'tagline_ar', 'tagline_en', 'description_ar', 'description_en', 'address_ar', 'address_en', 'departments', 'phone', 'whatsapp', 'contacts', 'branches', 'map_url', 'lat', 'lng', 'hero_mode', 'photo_style', 'hours', 'return_days', 'reserve_hours', 'instagram', 'facebook', 'tiktok', 'shipping_fee', 'free_shipping_over', 'offer_badge_ar', 'offer_badge_en', 'logo_initials', 'logo_color'];
+const FIELDS = ['name_ar', 'name_en', 'tagline_ar', 'tagline_en', 'description_ar', 'description_en', 'address_ar', 'address_en', 'departments', 'phone', 'whatsapp', 'contacts', 'branches', 'map_url', 'lat', 'lng', 'hero_mode', 'photo_style', 'hours', 'return_days', 'reserve_hours', 'delivery_days', 'instagram', 'facebook', 'tiktok', 'shipping_fee', 'free_shipping_over', 'offer_badge_ar', 'offer_badge_en', 'logo_initials', 'logo_color'];
 
 /** Exchange & return policy: one clear period choice (saved with the page) plus a note on pieces excluded one by one. */
 function ReturnsBox({ days, onDays }) {
@@ -63,6 +63,27 @@ function ReturnsBox({ days, onDays }) {
           <Button size="sm" variant="secondary" disabled={busy} onClick={reset}>{t('settings.allowReturnAll')}</Button>
         </div>
       )}
+    </div>
+  );
+}
+
+/** How long the store needs to deliver an order. Shoppers see it on the product page and in tracking; not set = the normal 24 hours. */
+function DeliveryTimeBox({ days, onDays }) {
+  const { lang } = useI18n();
+  const L = (ar, en) => (lang === 'ar' ? ar : en);
+  const cur = String(days || '1');
+  const opts = [['1', L('خلال يوم (24 ساعة)', 'Within 1 day')], ['2', L('يومين', '2 days')], ['3', L('3 أيام', '3 days')], ['5', L('5 أيام', '5 days')], ['7', L('أسبوع', '1 week')]];
+  const values = opts.some(([v]) => v === cur) ? opts : [...opts, [cur, L(`${cur} أيام`, `${cur} days`)]].sort((a, b) => Number(a[0]) - Number(b[0]));
+  return (
+    <div className="sm:col-span-2 rounded-2xl border border-line bg-surface p-4">
+      <p className="text-sm font-semibold">{L('مدة التوصيل', 'Delivery time')}</p>
+      <p className="mt-0.5 text-[12.5px] leading-relaxed text-muted">{L('العميل بيشوفها في صفحة المنتج وفي تتبّع الطلب. لو ما حددتش، التوصيل خلال 24 ساعة. اختار المدة اللي تقدر تلتزم بيها فعلًا.', 'Shoppers see it on the product page and when tracking. If you do not set it, delivery is within 24 hours. Pick a time you can really keep.')}</p>
+      <div className="mt-2 flex flex-wrap gap-2" role="radiogroup" aria-label={L('مدة التوصيل', 'Delivery time')}>
+        {values.map(([v, label]) => (
+          <button key={v} type="button" role="radio" aria-checked={cur === v} onClick={() => onDays(v)}
+            className={'h-9 rounded-full px-4 text-[13px] font-semibold ring-1 transition active:scale-95 ' + (cur === v ? 'bg-btn text-on-btn ring-transparent' : 'ring-line hover:bg-fg/[0.05]')}>{label}</button>
+        ))}
+      </div>
     </div>
   );
 }
@@ -264,7 +285,7 @@ export default function Settings() {
     const x = ({
       name_ar: s.name.ar, name_en: s.name.en, tagline_ar: s.tagline.ar === 'أهلاً بيك في متجرنا' ? '' : (s.tagline.ar || ''), tagline_en: s.tagline.en === 'Welcome to our store' ? '' : (s.tagline.en || ''), description_ar: s.description.ar, description_en: s.description.en,
       address_ar: s.address.ar, address_en: s.address.en, departments: s.departments?.length ? s.departments : (s.category && s.category !== 'mixed' ? [s.category] : []), phone: s.phone || '', whatsapp: s.whatsapp || '', contacts: (s.contacts || []).map((c) => ({ label: c.label || '', phone: c.phone || '' })), branches: (s.branches || []).map((b) => ({ name: b.name || '', address: b.address || '', phone: b.phone || '', map_url: b.map_url || '' })), map_url: s.mapUrl || '', lat: s.lat ?? '', lng: s.lng ?? '', hero_mode: s.heroMode || 'auto', photo_style: s.photoStyle || 'white', hours: scheduleFromStore(s.hours), instagram: s.instagram || '', facebook: s.facebook || '', tiktok: s.tiktok || '',
-      return_days: String(s.returnDays ?? 3), reserve_hours: String(s.reserveHours ?? 24), shipping_fee: String(s.shippingFee), free_shipping_over: String(s.freeShippingOver), offer_badge_ar: s.offerBadge?.ar || '', offer_badge_en: s.offerBadge?.en || '',
+      return_days: String(s.returnDays ?? 3), reserve_hours: String(s.reserveHours ?? 24), delivery_days: String(s.deliveryDays ?? 1), shipping_fee: String(s.shippingFee), free_shipping_over: String(s.freeShippingOver), offer_badge_ar: s.offerBadge?.ar || '', offer_badge_en: s.offerBadge?.en || '',
       logo_initials: s.logoInitials || (s.name.ar || s.name.en || s.code || '').trim().replace(/\s+/g, '').slice(0, 2), logo_color: s.logoColor || '#1B1B1B',
     });
     setF(x);
@@ -288,6 +309,7 @@ export default function Settings() {
       body.lng = body.lng === '' || body.lng == null ? null : Number(body.lng);
       body.return_days = Math.min(60, Number(body.return_days || 0));
       body.reserve_hours = Math.min(72, Number(body.reserve_hours || 0));
+      body.delivery_days = Math.max(1, Math.min(14, Number(body.delivery_days || 1)));
       body.shipping_fee = Number(body.shipping_fee || 0);
       body.free_shipping_over = Number(body.free_shipping_over || 0);
       body.offer_badge_ar = body.offer_badge_ar || null;
@@ -436,6 +458,7 @@ export default function Settings() {
                 )}
               </div>
               <ReturnsBox days={f.return_days} onDays={(v) => setF({ ...f, return_days: v })} />
+              <DeliveryTimeBox days={f.delivery_days} onDays={(v) => setF({ ...f, delivery_days: v })} />
               <ReserveBox hours={f.reserve_hours} hasPlace={Boolean(f.address_ar || f.map_url || f.lat)} onHours={(v) => setF({ ...f, reserve_hours: v })} />
               <Field label={t('settings.badgeAr')} hint={t('settings.badgeHint')}><Input dir="rtl" value={f.offer_badge_ar} onChange={set('offer_badge_ar')} maxLength={30} /></Field>
               <Field label={t('settings.badgeEn')}><Input dir="ltr" value={f.offer_badge_en} onChange={set('offer_badge_en')} maxLength={30} /></Field>

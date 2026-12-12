@@ -312,3 +312,32 @@ export function importSheetRatesV2(db) {
     console.error(`[delivery] price sheet v2 import failed: ${e.message}`);
   }
 }
+
+/** Map locations read from Google Maps for sheet areas that had none (22 were missing). Areas not listed here still have no pin. */
+export const SHEET_COORDS_V2 = [
+  ['مساكن الموالح', 30.4644, 31.1886], ['المحطة', 30.4559, 31.1807], ['فنون تطبيقية', 30.4742, 31.1999], ['تمريض', 30.4762, 31.1973],
+  ['حاسبات ومعلومات', 30.4741, 31.2001], ['حقوق', 30.4798, 31.1944], ['عزبة المتيني', 30.4454, 31.1966],
+  ['أجهور', 30.2997, 31.1496], ['سندنهور', 30.4142, 31.1945], ['كفر سندنهور', 30.4108, 31.1736], ['مول العابد', 30.3893, 31.1923],
+  ['كفر الشيخ إبراهيم', 30.4267, 31.2555], ['كفر منصور', 30.5130, 31.2258], ['جمجرة', 30.5026, 31.2341],
+  ['كفر عامر', 30.5251, 31.2312], ['المنطقة الصناعية', 30.4786, 31.2178],
+];
+
+/** One-time (flag delivery_sheet_coords_v2): add the pins above to areas that still have none. Never overwrites a pin. */
+export function importSheetCoordsV2(db) {
+  if (db.prepare("SELECT 1 FROM app_settings WHERE key='delivery_sheet_coords_v2'").get()) return;
+  db.exec('BEGIN');
+  try {
+    const rows = db.prepare('SELECT id, city FROM delivery_rates WHERE lat IS NULL').all();
+    const byNorm = new Map();
+    for (const r of rows) { const k = norm(r.city); if (!byNorm.has(k)) byNorm.set(k, []); byNorm.get(k).push(r.id); }
+    const upd = db.prepare('UPDATE delivery_rates SET lat=?, lng=? WHERE id=?');
+    let n = 0;
+    for (const [city, lat, lng] of SHEET_COORDS_V2) for (const id of byNorm.get(norm(city)) || []) { upd.run(lat, lng, id); n += 1; }
+    db.prepare("INSERT INTO app_settings(key,value) VALUES('delivery_sheet_coords_v2','1')").run();
+    db.exec('COMMIT');
+    console.log(`[delivery] sheet coords v2: set map locations on ${n} areas`);
+  } catch (e) {
+    try { db.exec('ROLLBACK'); } catch { /* ignore */ }
+    console.error(`[delivery] sheet coords v2 failed: ${e.message}`);
+  }
+}

@@ -47,12 +47,14 @@ export const DEFAULTS = {
   cashback: { on: false, pct: 2, cap: 30, min: 300, days: 30, since: null },
   hourDeal: { on: false, type: 'percentage', value: 10, max_discount: 50, min_subtotal: 300, minutes: 60, maxUses: 50 },
   dormant: { on: false, days: 90, value: 50, min: 300, validDays: 14, perDay: 30 },
+  rooms: { on: false, hours: 2, max: 6, off2: 15, off3: 25, off4: 30, hostBonus: 10, min: 300, days: 2, cooldownDays: 7 },
 };
 const RULES = {
   referral: { inviteeValue: [0, 500], inviteeMin: [0, 5000], inviterValue: [0, 500], inviterMin: [0, 5000], days: [1, 90], maxPerInviter: [1, 100], milestoneCount: [0, 50], milestoneValue: [0, 1000] },
   cashback: { pct: [1, 10], cap: [5, 200], min: [0, 5000], days: [1, 90] },
   hourDeal: { value: [1, 500], max_discount: [0, 1000], min_subtotal: [0, 5000], minutes: [15, 360], maxUses: [1, 500] },
   dormant: { days: [30, 365], value: [5, 300], min: [0, 5000], validDays: [3, 60], perDay: [1, 200] },
+  rooms: { hours: [1, 24], max: [2, 10], off2: [0, 100], off3: [0, 150], off4: [0, 200], hostBonus: [0, 100], min: [0, 5000], days: [1, 14], cooldownDays: [0, 60] },
 };
 const kv = (k) => q.get('SELECT value FROM app_settings WHERE key=?', [k])?.value;
 const kvSet = (k, v) => q.run('INSERT INTO app_settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value', [k, v]);
@@ -78,6 +80,7 @@ export function saveSection(name, body = {}) {
   }
   if (name === 'hourDeal' && body.type !== undefined) { if (!['percentage', 'fixed'].includes(body.type)) errors.type = 'invalid'; else next.type = body.type; }
   if (name === 'hourDeal' && (body.type === 'percentage' || (body.type === undefined && next.type === 'percentage')) && Number(next.value) > 90) errors.value = 'between_1_90';
+  if (name === 'rooms' && !Object.keys(errors).length) { if (next.off3 < next.off2) errors.off3 = 'not_less_than_previous'; if (next.off4 < next.off3) errors.off4 = 'not_less_than_previous'; }
   if (Object.keys(errors).length) return { errors };
   if (body.on !== undefined) {
     next.on = Boolean(body.on);
@@ -301,9 +304,11 @@ export function startGrowthJobs() {
   const run = () => {
     try { processRewards(); } catch (e) { console.error(`[growth rewards] ${e.message}`); }
     try { sweepDormant(); } catch (e) { console.error(`[growth dormant] ${e.message}`); }
+    try { sweepRooms(); } catch (e) { console.error(`[growth rooms] ${e.message}`); }
   };
   setTimeout(run, 120e3).unref?.();
   setInterval(run, 30 * 60e3).unref?.();
+  setInterval(() => { try { sweepRooms(); } catch (e) { console.error(`[growth rooms] ${e.message}`); } }, 60e3).unref?.();
   setInterval(() => { try { sweepDeals(); } catch (e) { console.error(`[growth deals] ${e.message}`); } }, 60e3).unref?.();
 }
 
@@ -316,7 +321,7 @@ export function growthStats() {
       FROM growth_rewards r JOIN orders o ON UPPER(o.coupon_code)=UPPER(r.code) AND o.status<>'cancelled' WHERE r.code IS NOT NULL GROUP BY r.kind`).map((x) => [x.kind, x]));
   const open = Object.fromEntries(q.all(`SELECT r.kind, COALESCE(SUM(r.value),0) AS v FROM growth_rewards r JOIN platform_coupons c ON c.code=r.code
       WHERE c.active=1 AND c.usage_count=0 AND (c.ends_at IS NULL OR c.ends_at >= ?) GROUP BY r.kind`, [day]).map((x) => [x.kind, x.v]));
-  const kinds = ['referral_invitee', 'referral_inviter', 'referral_milestone', 'cashback', 'hour_deal', 'dormant'];
+  const kinds = ['referral_invitee', 'referral_inviter', 'referral_milestone', 'cashback', 'hour_deal', 'dormant', 'room'];
   const stats = Object.fromEntries(kinds.map((k) => [k, { minted: by[k]?.coupons || 0, used: used[k]?.n || 0, cost: used[k]?.cost || 0, open: open[k] || 0 }]));
   return {
     stats,
@@ -334,6 +339,7 @@ export function exposure(cfg = getConfig()) {
     cashbackPerOrderMax: cfg.cashback.cap,
     hourDealMax: hourPer * h.maxUses,
     dormantPerDayMax: cfg.dormant.value * cfg.dormant.perDay,
+    roomMax: cfg.rooms.max * cfg.rooms.off4 + cfg.rooms.hostBonus, // one full room: every member at the top tier + the host's bonus
   };
 }
 
@@ -358,3 +364,124 @@ export function myCredits(phone) {
       WHERE r.phone=? AND r.code IS NOT NULL AND c.active=1 AND c.usage_count=0 AND (c.ends_at IS NULL OR c.ends_at >= ?)
       ORDER BY c.ends_at LIMIT 20`, [phone, today]);
 }
+
+/* ───────── friends room («غرفة الصحاب») ─────────
+ * A shopper opens a room for their area and shares the link; friends join. When the room closes (time is up, it is full, or the host
+ * closes it) every member gets ONE single-use coupon whose value depends on how many joined. The saving is real because Twist's courier
+ * makes one trip for the same area. Like every growth tool it is paid as platform coupons: the order path is never touched, a room that
+ * closes with fewer than 2 members pays nothing, and the admin sees minted / used / real cost under kind «room». */
+db.exec(`CREATE TABLE IF NOT EXISTS growth_rooms (
+  id INTEGER PRIMARY KEY, code TEXT NOT NULL UNIQUE, host TEXT NOT NULL, governorate TEXT NOT NULL, city TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'open', closes_at TEXT NOT NULL, tier_value INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')), closed_at TEXT
+);
+CREATE TABLE IF NOT EXISTS growth_room_members (
+  id INTEGER PRIMARY KEY, room_id INTEGER NOT NULL, who TEXT NOT NULL, name TEXT NOT NULL, coupon_code TEXT, coupon_value INTEGER NOT NULL DEFAULT 0,
+  joined_at TEXT NOT NULL DEFAULT (datetime('now')), UNIQUE(room_id, who)
+);
+CREATE INDEX IF NOT EXISTS idx_room_members_who ON growth_room_members(who);`);
+
+const isoNow = () => new Date().toISOString();
+const roomOff = (n, R) => (n >= 4 ? R.off4 : n === 3 ? R.off3 : n === 2 ? R.off2 : 0);
+const firstName = (v) => String(v || '').trim().split(/\s+/)[0].slice(0, 14) || 'صاحب';
+const roomOf = (who) => q.get("SELECT r.* FROM growth_rooms r JOIN growth_room_members m ON m.room_id=r.id WHERE m.who=? AND r.status='open' AND r.closes_at>?", [who, isoNow()]);
+const roomRecentlyPaid = (who, days) => days > 0 && q.val("SELECT COUNT(*) FROM growth_room_members m JOIN growth_rooms r ON r.id=m.room_id WHERE m.who=? AND m.coupon_code IS NOT NULL AND r.closed_at>=?", [who, new Date(Date.now() - days * 864e5).toISOString()]) > 0;
+
+function closeRoom(room, cfg = getConfig()) {
+  const R = cfg.rooms;
+  tx(() => {
+    const fresh = q.get('SELECT * FROM growth_rooms WHERE id=?', [room.id]);
+    if (!fresh || fresh.status !== 'open') return;
+    const members = q.all('SELECT * FROM growth_room_members WHERE room_id=? ORDER BY id', [fresh.id]);
+    const base = roomOff(members.length, R);
+    if (!R.on || members.length < 2 || base <= 0) { q.run("UPDATE growth_rooms SET status='expired', closed_at=? WHERE id=?", [isoNow(), fresh.id]); return; }
+    for (const m of members) {
+      const value = base + (m.who === fresh.host ? R.hostBonus : 0);
+      const code = mint({
+        prefix: 'ROOM', kind: 'room', phone: m.who, value, min: R.min, days: R.days,
+        titleAr: `غرفة الصحاب: خصم ${value} جنيه`, titleEn: `Friends room: ${value} EGP off`,
+      });
+      q.run('UPDATE growth_room_members SET coupon_code=?, coupon_value=? WHERE id=?', [code, value, m.id]);
+      tell(m.who, { title: 'غرفة الصحاب اكتملت 🎉', body: `كوبونك ${code}: خصم ${value} جنيه على طلبك لحد ${dayStr(R.days)}`, url: `/room/${fresh.code}` });
+    }
+    q.run("UPDATE growth_rooms SET status='done', tier_value=?, closed_at=? WHERE id=?", [base, isoNow(), fresh.id]);
+  });
+}
+
+export function sweepRooms() {
+  const cfg = getConfig(); let n = 0;
+  for (const r of q.all("SELECT * FROM growth_rooms WHERE status='open' AND closes_at<=?", [isoNow()])) { closeRoom(r, cfg); n += 1; }
+  return n;
+}
+
+/** What the room page shows. `who` (optional) = the signed-in shopper's key, to tell them their own coupon. Never exposes phones: first names only. */
+export function roomView(rawCode, who = null) {
+  const code = String(rawCode || '').toUpperCase();
+  let room = q.get('SELECT * FROM growth_rooms WHERE code=?', [code]);
+  if (!room) throw new AppError(404, 'room_not_found', 'This room does not exist.');
+  const cfg = getConfig(); const R = cfg.rooms;
+  if (room.status === 'open' && room.closes_at <= isoNow()) { closeRoom(room, cfg); room = q.get('SELECT * FROM growth_rooms WHERE id=?', [room.id]); }
+  const members = q.all('SELECT * FROM growth_room_members WHERE room_id=? ORDER BY id', [room.id]);
+  const n = members.length; const off = roomOff(n, R);
+  const nextN = n < 2 ? 2 : n + 1;
+  const next = room.status === 'open' && nextN <= R.max && roomOff(nextN, R) > off ? { n: nextN, off: roomOff(nextN, R) } : null;
+  const mine = who ? members.find((m) => m.who === who) : null;
+  return {
+    code: room.code, status: room.status, city: room.city, governorate: room.governorate, closesAt: room.closes_at, on: R.on,
+    count: n, max: R.max, off, next, min: R.min, hostBonus: R.hostBonus, couponDays: R.days,
+    hostName: firstName(members.find((m) => m.who === room.host)?.name),
+    members: members.map((m) => ({ name: firstName(m.name), host: m.who === room.host })),
+    tiers: [2, 3, 4].filter((k) => k <= R.max).map((k) => ({ n: k, off: roomOff(k, R) })),
+    mine: mine ? { joined: true, host: mine.who === room.host, code: mine.coupon_code || null, value: mine.coupon_value || 0 } : { joined: false },
+  };
+}
+
+export function createRoom(who, name, { governorate, city } = {}) {
+  const R = getConfig().rooms;
+  if (!R.on) throw new AppError(404, 'rooms_off', 'Friends rooms are not available right now.');
+  const gov = String(governorate || '').trim().slice(0, 40); const area = String(city || '').trim().slice(0, 60);
+  if (!gov || area.length < 2) throw new AppError(422, 'validation_failed', 'Pick your area.', { city: 'required' });
+  checkRateLimit(`growth:room-create:${who}`, { max: 5, windowMs: 3600e3, code: 'rate_limited', message: 'Too many rooms. Please try again later.' });
+  if (roomOf(who)) throw new AppError(409, 'already_in_room', 'You already have an open room.');
+  if (roomRecentlyPaid(who, R.cooldownDays)) throw new AppError(429, 'room_cooldown', 'You got a room reward recently. Try again in a few days.');
+  let code; do { code = rand(6); } while (q.val('SELECT id FROM growth_rooms WHERE code=?', [code]));
+  const closes = new Date(Date.now() + R.hours * 3600e3).toISOString();
+  tx(() => {
+    const id = insert('growth_rooms', { code, host: who, governorate: gov, city: area, status: 'open', closes_at: closes });
+    insert('growth_room_members', { room_id: id, who, name: String(name || '').trim().slice(0, 40) || 'صاحب' });
+  });
+  return roomView(code, who);
+}
+
+export function joinRoom(rawCode, who, name) {
+  const cfg = getConfig(); const R = cfg.rooms;
+  const code = String(rawCode || '').toUpperCase();
+  let room = q.get('SELECT * FROM growth_rooms WHERE code=?', [code]);
+  if (!room) throw new AppError(404, 'room_not_found', 'This room does not exist.');
+  if (room.status === 'open' && room.closes_at <= isoNow()) { closeRoom(room, cfg); room = q.get('SELECT * FROM growth_rooms WHERE id=?', [room.id]); }
+  if (room.status !== 'open') throw new AppError(410, 'room_closed', 'This room is closed.');
+  if (!R.on) throw new AppError(404, 'rooms_off', 'Friends rooms are not available right now.');
+  if (q.get('SELECT 1 FROM growth_room_members WHERE room_id=? AND who=?', [room.id, who])) return roomView(code, who);
+  checkRateLimit(`growth:room-join:${who}`, { max: 20, windowMs: 3600e3, code: 'rate_limited', message: 'Too many attempts. Please try again later.' });
+  const other = roomOf(who);
+  if (other) throw new AppError(409, 'already_in_room', 'You are already in another open room.');
+  if (roomRecentlyPaid(who, R.cooldownDays)) throw new AppError(429, 'room_cooldown', 'You got a room reward recently. Try again in a few days.');
+  if (q.val('SELECT COUNT(*) FROM growth_room_members WHERE room_id=?', [room.id]) >= R.max) throw new AppError(409, 'room_full', 'This room is full.');
+  insert('growth_room_members', { room_id: room.id, who, name: String(name || '').trim().slice(0, 40) || 'صاحب' });
+  if (q.val('SELECT COUNT(*) FROM growth_room_members WHERE room_id=?', [room.id]) >= R.max) closeRoom(room, cfg); // full: pay out now
+  return roomView(code, who);
+}
+
+/** The host can stop waiting once there are at least 2 members. */
+export function closeRoomNow(rawCode, who) {
+  const code = String(rawCode || '').toUpperCase();
+  const room = q.get('SELECT * FROM growth_rooms WHERE code=?', [code]);
+  if (!room) throw new AppError(404, 'room_not_found', 'This room does not exist.');
+  if (room.host !== who) throw new AppError(403, 'forbidden', 'Only the host can close the room.');
+  if (room.status !== 'open') return roomView(code, who);
+  if (q.val('SELECT COUNT(*) FROM growth_room_members WHERE room_id=?', [room.id]) < 2) throw new AppError(409, 'need_more', 'Wait for at least one friend first.');
+  closeRoom(room);
+  return roomView(code, who);
+}
+
+export function myRoom(who) { const r = roomOf(who); return r ? roomView(r.code, who) : null; }

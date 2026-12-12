@@ -194,7 +194,7 @@ export default function GrowthTools() {
       <p className="rounded-2xl bg-secondary p-3 text-[13px] leading-6">كل المكافآت كوبونات لمرة واحدة بتتخصم من عمولتك، والمحل بياخد حقه كامل. الأرقام اللي تحت بتتحسب على متوسط طلباتك الفعلي والنسبتين المضبوطتين في إعدادات العمولة.</p>
 
       <div role="tablist" className="sticky top-0 z-10 -mx-1 flex gap-2 overflow-x-auto bg-canvas/95 px-1 py-2 backdrop-blur">
-        {[['referral', 'ادعُ صاحبك', cfg.referral], ['cashback', 'رصيد تويست', cfg.cashback], ['hourDeal', 'عرض الساعة', cfg.hourDeal], ['dormant', 'وحشتنا', cfg.dormant]].map(([k, label, c]) => (
+        {[['referral', 'ادعُ صاحبك', cfg.referral], ['cashback', 'رصيد تويست', cfg.cashback], ['hourDeal', 'عرض الساعة', cfg.hourDeal], ['dormant', 'وحشتنا', cfg.dormant], ['rooms', 'غرفة الصحاب', cfg.rooms]].map(([k, label, c]) => (
           <button key={k} role="tab" aria-selected={tab === k} type="button" onClick={() => setTab(k)} className={`inline-flex h-10 shrink-0 items-center gap-2 rounded-full px-4 text-sm font-bold transition ${tab === k ? 'bg-fg text-white' : 'bg-elevated text-fg ring-1 ring-line hover:bg-secondary'}`}>
             <span className={`h-2 w-2 rounded-full ${c?.on ? 'bg-emerald-500' : 'bg-fg/25'}`} aria-hidden="true" />{label}
           </button>
@@ -325,6 +325,41 @@ export default function GrowthTools() {
         spec={(x) => ({ type: 'fixed', value: Number(x.value) || 0, min_subtotal: Number(x.min) || 0 })}
         specTitle="الخسارة قصاد عمولتك لما العميل يرجع ويطلب"
         extra={<DormantControls onChanged={on} enabled={cfg.dormant.on} />}
+        onChanged={on}
+      />
+      </>)}
+
+      {tab === 'rooms' && (<>
+      <ToolCard
+        how={{
+          what: 'عميل يفتح «غرفة» لمنطقته ويبعت رابطها لصحابه على واتساب. كل ما صحابه يدخلوا، خصم التوصيل بيكبر. لما الغرفة تقفل، كل واحد فيهم بياخد كوبون لمرة واحدة.',
+          steps: [
+            'العميل (بحساب جوجل أو رقم) بيدوس «افتح غرفة» ويختار منطقته، فبيطلعله رابط وعدّاد وقت.',
+            'صحابه بيفتحوا الرابط، بيسجّلوا دخول ويدخلوا الغرفة بضغطة واحدة.',
+            'الغرفة بتقفل لما الوقت يخلص أو العدد يكتمل أو الداعي يقفلها (بعد ما يدخل صاحب واحد على الأقل).',
+            'لو كانوا اتنين أو أكتر، كل عضو بياخد كوبون بقيمة الشريحة (2 أو 3 أو 4 فأكتر)، والداعي بياخد «مكافأة صاحب الغرفة» زيادة.',
+            'لو الغرفة قفلت بعضو واحد بس، مفيش أي كوبون وبالتالي مفيش أي تكلفة.',
+          ],
+          example: 'اتنين: 15 ج. تلاتة: 25 ج. أربعة فأكتر: 30 ج لكل واحد، والداعي +10 ج. كوبون صالح يومين وللطلبات من 300 ج.',
+          money: 'الكوبونات على حساب تويست. الوفر حقيقي لأن مندوب الشحن بيعمل رحلة واحدة لنفس المنطقة بدل رحلات. التكلفة الفعلية بس للي يستخدم الكوبون ويطلب.',
+          safety: 'كل عميل في غرفة واحدة مفتوحة بس، وبعد ما ياخد مكافأة بيستنى «فترة الانتظار» قبل غرفة جديدة، وحد أقصى لعدد الأعضاء، وحد أدنى للطلب، ومحدش ياخد حاجة لو الغرفة اتقفلت بعضو واحد.',
+        }}
+        id="rooms" icon={Users} title="غرفة الصحاب" cfg={cfg.rooms} stats={stats.room || { minted: 0, used: 0, cost: 0, open: 0 }}
+        desc="العملاء بيجمّعوا صحابهم في نفس المنطقة، والشحن بينزل لكل واحد. بتجيبلك عملاء جداد من غير إعلان، وتكلفتها محدودة بتوفير الشحن."
+        fields={[
+          { key: 'hours', label: 'مدة الغرفة', suffix: 'ساعة', min: 1, max: 24 },
+          { key: 'max', label: 'أقصى عدد أعضاء', min: 2, max: 10 },
+          { key: 'off2', label: 'خصم لو دخلوا 2', suffix: 'ج.م', min: 0, max: 100 },
+          { key: 'off3', label: 'خصم لو دخلوا 3', suffix: 'ج.م', min: 0, max: 150 },
+          { key: 'off4', label: 'خصم لو دخلوا 4 فأكتر', suffix: 'ج.م', min: 0, max: 200 },
+          { key: 'hostBonus', label: 'مكافأة صاحب الغرفة', suffix: 'ج.م', min: 0, max: 100 },
+          { key: 'min', label: 'أقل طلب للكوبون', suffix: 'ج.م', min: 0, max: 5000 },
+          { key: 'days', label: 'صلاحية الكوبون', suffix: 'يوم', min: 1, max: 14 },
+          { key: 'cooldownDays', label: 'فترة الانتظار بعد المكافأة', suffix: 'يوم', min: 0, max: 60 },
+        ]}
+        worst={`الغرفة الكاملة (${fmtNum(cfg.rooms.max)} أعضاء) بتكلّف لحد ${fmtMoney(ex.roomMax)}، والتكلفة الفعلية بس للي بيستخدموا الكوبون ويطلبوا. غرفة بعضو واحد مبتكلفش حاجة.`}
+        spec={(x) => ({ type: 'fixed', value: Number(x.off4) || 0, min_subtotal: Number(x.min) || 0 })}
+        specTitle="الخسارة قصاد عمولتك لما العضو يطلب بأعلى شريحة"
         onChanged={on}
       />
       </>)}
